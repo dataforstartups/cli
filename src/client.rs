@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
+use rand::RngCore;
 use reqwest::header::{HeaderMap, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -404,10 +405,9 @@ where
     }
 
     let dest_path = PathBuf::from(output_target);
-    let tmp_path = temp_part_path(&dest_path);
+    let (tmp_path, mut file) = create_exclusive_staging_file(&dest_path).await?;
 
     let result = async {
-        let mut file = tokio::fs::File::create(&tmp_path).await?;
         let bytes_written = copy_stream(prefix, stream, expected_bytes, &mut file).await?;
         file.flush().await?;
         file.sync_all().await?;
@@ -471,17 +471,40 @@ where
     Ok(bytes_written)
 }
 
-fn temp_part_path(dest: &Path) -> PathBuf {
-    let pid = std::process::id();
+async fn create_exclusive_staging_file(
+    dest: &Path,
+) -> Result<(PathBuf, tokio::fs::File), CliError> {
     let file_name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("export");
-    let part_name = format!(".{file_name}.dfs-part-{pid}");
-    match dest.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
-        _ => PathBuf::from(part_name),
+
+    for _ in 0..16 {
+        let mut nonce = [0u8; 8];
+        rand::rng().fill_bytes(&mut nonce);
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let part_name = format!(".{file_name}.dfs-part-{hex}");
+        let candidate = match dest.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
+            _ => PathBuf::from(part_name),
+        };
+
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+
+        match opts.open(&candidate).await {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CliError::Io(e)),
+        }
     }
+
+    Err(CliError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique export staging file",
+    )))
 }
 
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
