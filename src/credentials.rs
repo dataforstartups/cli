@@ -129,14 +129,33 @@ impl CredentialStore for FileCredentialStore {
             }
         }
         let serialized = serde_json::to_string(creds)?;
-        fs::write(&self.path, serialized).map_err(|e| CliError::CredentialStore {
-            message: format!("failed to write credentials file: {e}"),
-        })?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            let _ = fs::set_permissions(&self.path, perms);
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&self.path)
+                .map_err(|e| CliError::CredentialStore {
+                    message: format!("failed to open credentials file: {e}"),
+                })?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| CliError::CredentialStore {
+                    message: format!("failed to restrict credentials file permissions: {e}"),
+                })?;
+            file.write_all(serialized.as_bytes())
+                .map_err(|e| CliError::CredentialStore {
+                    message: format!("failed to write credentials file: {e}"),
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&self.path, serialized).map_err(|e| CliError::CredentialStore {
+                message: format!("failed to write credentials file: {e}"),
+            })?;
         }
         Ok(())
     }
