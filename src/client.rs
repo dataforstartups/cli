@@ -284,61 +284,60 @@ impl DfsClient {
                 return Ok(ExportResult::Link(link));
             }
 
-            // Peek the first chunk to distinguish `{ "url", "expires_at" }` from a direct
-            // streamed JSON array `[...]`.
+            // Peek leading chunks (skipping whitespace-only chunks) to distinguish
+            // `{ "url", "expires_at" }` from a direct streamed JSON array `[...]`.
             let expected_bytes = resp.content_length();
             let mut stream = resp.bytes_stream();
-            let mut first_buf = Vec::new();
+            let mut prefix_buf = Vec::new();
+            let mut first_non_ws = None;
 
-            if let Some(first_item) = stream.next().await {
-                let first_chunk = first_item.map_err(|e| CliError::InterruptedDownload {
-                    bytes_written: 0,
-                    expected_bytes,
-                    reason: sanitize_reqwest_error(e),
-                })?;
-                let trimmed_first = first_chunk
-                    .iter()
-                    .copied()
-                    .find(|b| !b.is_ascii_whitespace());
-
-                if trimmed_first == Some(b'{') {
-                    first_buf.extend_from_slice(&first_chunk);
-                    while first_buf.len() <= 65_536 {
-                        match stream.next().await {
-                            Some(Ok(chunk)) => first_buf.extend_from_slice(&chunk),
-                            Some(Err(e)) => {
-                                return Err(CliError::InterruptedDownload {
-                                    bytes_written: first_buf.len() as u64,
-                                    expected_bytes,
-                                    reason: sanitize_reqwest_error(e),
-                                });
-                            }
-                            None => break,
+            while prefix_buf.len() <= 65_536 {
+                match stream.next().await {
+                    Some(Ok(chunk)) => {
+                        if first_non_ws.is_none() {
+                            first_non_ws = chunk
+                                .iter()
+                                .copied()
+                                .find(|b| !b.is_ascii_whitespace());
+                        }
+                        prefix_buf.extend_from_slice(&chunk);
+                        if first_non_ws.is_some() {
+                            break;
                         }
                     }
-
-                    if let Ok(link) = serde_json::from_slice::<ExportLink>(&first_buf) {
-                        return self.download_signed_export(args, &link).await;
+                    Some(Err(e)) => {
+                        return Err(CliError::InterruptedDownload {
+                            bytes_written: prefix_buf.len() as u64,
+                            expected_bytes,
+                            reason: sanitize_reqwest_error(e),
+                        });
                     }
-                    // Not an ExportLink; stream what we read plus any remaining chunks.
-                    return stream_prefixed_to_destination(
-                        args,
-                        &first_buf,
-                        stream,
-                        expected_bytes,
-                    )
-                    .await;
-                } else {
-                    return stream_prefixed_to_destination(
-                        args,
-                        &first_chunk,
-                        stream,
-                        expected_bytes,
-                    )
-                    .await;
+                    None => break,
                 }
             }
-            return stream_prefixed_to_destination(args, &[], stream, expected_bytes).await;
+
+            if first_non_ws == Some(b'{') {
+                while prefix_buf.len() <= 65_536 {
+                    match stream.next().await {
+                        Some(Ok(chunk)) => prefix_buf.extend_from_slice(&chunk),
+                        Some(Err(e)) => {
+                            return Err(CliError::InterruptedDownload {
+                                bytes_written: prefix_buf.len() as u64,
+                                expected_bytes,
+                                reason: sanitize_reqwest_error(e),
+                            });
+                        }
+                        None => break,
+                    }
+                }
+
+                if let Ok(link) = serde_json::from_slice::<ExportLink>(&prefix_buf) {
+                    return self.download_signed_export(args, &link).await;
+                }
+            }
+
+            return stream_prefixed_to_destination(args, &prefix_buf, stream, expected_bytes)
+                .await;
         }
 
         if args.url_only {
