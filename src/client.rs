@@ -4,10 +4,12 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use rand::RngCore;
-use reqwest::header::{HeaderMap, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER,
+};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use url::Url;
 
 use crate::cli::{ExportArgs, ExportFormat, FilterArgs, SearchArgs};
@@ -18,6 +20,7 @@ use crate::output::{
 
 const USER_AGENT: &str = concat!("dfs/", env!("CARGO_PKG_VERSION"));
 const MAX_RETRY_AFTER_SECS: u64 = 60;
+const STREAM_WRITE_BUF_CAPACITY: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct ApiErrorWrapper {
@@ -49,11 +52,10 @@ pub enum ExportResult {
 
 pub struct DfsClient {
     http: Client,
-    stream_http: Client,
     base_url: Url,
-    token: String,
+    auth_header: HeaderValue,
     max_retries: u32,
-    header_timeout: Duration,
+    request_timeout: Duration,
 }
 
 impl DfsClient {
@@ -68,33 +70,32 @@ impl DfsClient {
         })?;
         ensure_secure_api_url(&base_url)?;
 
+        let mut auth_header = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            CliError::Unauthorized {
+                message: "access token contains invalid header characters".to_string(),
+            }
+        })?;
+        auth_header.set_sensitive(true);
+
+        // Single shared HTTP client with TLS + connection pooling; per-request timeouts are
+        // applied individually so streaming export bodies are not capped by total request time.
         let http = Client::builder()
             .user_agent(USER_AGENT)
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(timeout_secs.clamp(1, 15)))
-            .timeout(Duration::from_secs(timeout_secs.max(1)))
             .build()
             .map_err(|e| CliError::Network {
                 message: format!("failed to initialize HTTP client: {e}"),
             })?;
 
-        // Streaming client intentionally omits total request timeout so large exports can finish.
-        let stream_http = Client::builder()
-            .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(timeout_secs.clamp(1, 15)))
-            .build()
-            .map_err(|e| CliError::Network {
-                message: format!("failed to initialize streaming HTTP client: {e}"),
-            })?;
-
-        let header_timeout = Duration::from_secs(timeout_secs.max(1));
+        let request_timeout = Duration::from_secs(timeout_secs.max(1));
 
         Ok(Self {
             http,
-            stream_http,
             base_url,
-            token,
+            auth_header,
             max_retries,
-            header_timeout,
+            request_timeout,
         })
     }
 
@@ -123,7 +124,8 @@ impl DfsClient {
             let resp = self
                 .http
                 .get(url.clone())
-                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .timeout(self.request_timeout)
+                .header(AUTHORIZATION, self.auth_header.clone())
                 .send()
                 .await
                 .map_err(|e| CliError::Network {
@@ -189,20 +191,24 @@ impl DfsClient {
         stderr: &mut impl Write,
     ) -> Result<DirectorySearchResponse, CliError> {
         let mut cursor = args.cursor.clone();
-        let mut all_rows = Vec::new();
+        let mut all_rows = Vec::with_capacity(args.limit as usize);
         let mut last_next_cursor;
 
+        let base_search_url = self.endpoint(&["v1", "datasets", &args.dataset, "directories"])?;
+        let filter_pairs = args.filters.to_query_pairs();
+        let limit_str = args.limit.to_string();
+
         loop {
-            let mut url = self.endpoint(&["v1", "datasets", &args.dataset, "directories"])?;
+            let mut url = base_search_url.clone();
             {
                 let mut pairs = url.query_pairs_mut();
-                for (k, v) in args.filters.to_query_pairs() {
-                    pairs.append_pair(k, &v);
+                for (k, v) in &filter_pairs {
+                    pairs.append_pair(k, v);
                 }
                 if let Some(sort) = args.sort {
                     pairs.append_pair("sort", sort.as_str());
                 }
-                pairs.append_pair("limit", &args.limit.to_string());
+                pairs.append_pair("limit", &limit_str);
                 if let Some(ref c) = cursor {
                     pairs.append_pair("cursor", c);
                 }
@@ -250,10 +256,10 @@ impl DfsClient {
         };
 
         let resp = tokio::time::timeout(
-            self.header_timeout,
-            self.stream_http
+            self.request_timeout,
+            self.http
                 .post(url)
-                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .header(AUTHORIZATION, self.auth_header.clone())
                 .json(&body)
                 .send(),
         )
@@ -261,7 +267,7 @@ impl DfsClient {
         .map_err(|_| CliError::Network {
             message: format!(
                 "timed out after {}s waiting for export response headers",
-                self.header_timeout.as_secs()
+                self.request_timeout.as_secs()
             ),
         })?
         .map_err(|e| CliError::Network {
@@ -369,19 +375,19 @@ impl DfsClient {
             message: format!("server returned invalid export download URL: {e}"),
         })?;
 
-        let mut req = self.stream_http.get(download_url.clone());
+        let mut req = self.http.get(download_url.clone());
         // Only attach bearer token if the download URL has the exact same origin as the API;
         // never leak API credentials to third-party object storage hosts.
         if same_origin(&self.base_url, &download_url) {
-            req = req.header(AUTHORIZATION, format!("Bearer {}", self.token));
+            req = req.header(AUTHORIZATION, self.auth_header.clone());
         }
 
-        let resp = tokio::time::timeout(self.header_timeout, req.send())
+        let resp = tokio::time::timeout(self.request_timeout, req.send())
             .await
             .map_err(|_| CliError::Network {
                 message: format!(
                     "timed out after {}s waiting for export download headers",
-                    self.header_timeout.as_secs()
+                    self.request_timeout.as_secs()
                 ),
             })?
             .map_err(|e| CliError::Network {
@@ -439,20 +445,20 @@ where
 {
     let output_target = args.output.as_deref().unwrap_or("-");
     if output_target == "-" {
-        let mut stdout = tokio::io::stdout();
+        let mut stdout = BufWriter::with_capacity(STREAM_WRITE_BUF_CAPACITY, tokio::io::stdout());
         let bytes_written = copy_stream(prefix, stream, expected_bytes, &mut stdout).await?;
         stdout.flush().await?;
         return Ok(ExportResult::StreamedToStdout { bytes_written });
     }
 
     let dest_path = PathBuf::from(output_target);
-    let (tmp_path, mut file) = create_exclusive_staging_file(&dest_path).await?;
+    let (tmp_path, file) = create_exclusive_staging_file(&dest_path).await?;
 
     let result = async {
-        let bytes_written = copy_stream(prefix, stream, expected_bytes, &mut file).await?;
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
+        let mut writer = BufWriter::with_capacity(STREAM_WRITE_BUF_CAPACITY, file);
+        let bytes_written = copy_stream(prefix, stream, expected_bytes, &mut writer).await?;
+        writer.flush().await?;
+        drop(writer);
         tokio::fs::rename(&tmp_path, &dest_path).await?;
         Ok::<u64, CliError>(bytes_written)
     }

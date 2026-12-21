@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::Write;
 
 use serde::{Deserialize, Serialize};
@@ -152,15 +153,21 @@ pub fn write_dataset_schema(
 
     writeln!(out, "{:<name_w$}  {:<type_w$}  DETAILS", "FIELD", "TYPE")?;
     for f in &schema.fields {
-        let detail = match &f.values {
-            Some(vals) if !vals.is_empty() => format!("{} [{}]", f.description, vals.join(", ")),
-            _ => f.description.clone(),
-        };
-        writeln!(
-            out,
-            "{:<name_w$}  {:<type_w$}  {}",
-            f.name, f.field_type, detail
-        )?;
+        match &f.values {
+            Some(vals) if !vals.is_empty() => writeln!(
+                out,
+                "{:<name_w$}  {:<type_w$}  {} [{}]",
+                f.name,
+                f.field_type,
+                f.description,
+                vals.join(", ")
+            )?,
+            _ => writeln!(
+                out,
+                "{:<name_w$}  {:<type_w$}  {}",
+                f.name, f.field_type, f.description
+            )?,
+        }
     }
     Ok(())
 }
@@ -250,13 +257,17 @@ pub fn write_export_link(
     Ok(())
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+fn truncate(s: &str, max_chars: usize) -> Cow<'_, str> {
+    if s.len() <= max_chars || s.chars().count() <= max_chars {
+        return Cow::Borrowed(s);
     }
     if max_chars <= 3 {
-        return s.chars().take(max_chars).collect();
+        return Cow::Owned(s.chars().take(max_chars).collect());
     }
-    let prefix: String = s.chars().take(max_chars - 3).collect();
-    format!("{prefix}...")
+    let mut out = String::with_capacity(max_chars);
+    for ch in s.chars().take(max_chars - 3) {
+        out.push(ch);
+    }
+    out.push_str("...");
+    Cow::Owned(out)
 }
