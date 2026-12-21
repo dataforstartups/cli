@@ -458,7 +458,9 @@ where
         let mut writer = BufWriter::with_capacity(STREAM_WRITE_BUF_CAPACITY, file);
         let bytes_written = copy_stream(prefix, stream, expected_bytes, &mut writer).await?;
         writer.flush().await?;
-        drop(writer);
+        let file = writer.into_inner();
+        file.sync_all().await?;
+        drop(file);
         tokio::fs::rename(&tmp_path, &dest_path).await?;
         Ok::<u64, CliError>(bytes_written)
     }
