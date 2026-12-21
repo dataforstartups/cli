@@ -136,7 +136,7 @@ impl CredentialStore for FileCredentialStore {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
-                .truncate(true)
+                .truncate(false)
                 .mode(0o600)
                 .open(&self.path)
                 .map_err(|e| CliError::CredentialStore {
@@ -146,6 +146,9 @@ impl CredentialStore for FileCredentialStore {
                 .map_err(|e| CliError::CredentialStore {
                     message: format!("failed to restrict credentials file permissions: {e}"),
                 })?;
+            file.set_len(0).map_err(|e| CliError::CredentialStore {
+                message: format!("failed to truncate credentials file: {e}"),
+            })?;
             file.write_all(serialized.as_bytes())
                 .map_err(|e| CliError::CredentialStore {
                     message: format!("failed to write credentials file: {e}"),
