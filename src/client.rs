@@ -53,6 +53,7 @@ pub struct DfsClient {
     base_url: Url,
     token: String,
     max_retries: u32,
+    header_timeout: Duration,
 }
 
 impl DfsClient {
@@ -85,12 +86,15 @@ impl DfsClient {
                 message: format!("failed to initialize streaming HTTP client: {e}"),
             })?;
 
+        let header_timeout = Duration::from_secs(timeout_secs.max(1));
+
         Ok(Self {
             http,
             stream_http,
             base_url,
             token,
             max_retries,
+            header_timeout,
         })
     }
 
@@ -245,16 +249,24 @@ impl DfsClient {
             },
         };
 
-        let resp = self
-            .stream_http
-            .post(url)
-            .header(AUTHORIZATION, format!("Bearer {}", self.token))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| CliError::Network {
-                message: sanitize_reqwest_error(e),
-            })?;
+        let resp = tokio::time::timeout(
+            self.header_timeout,
+            self.stream_http
+                .post(url)
+                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .json(&body)
+                .send(),
+        )
+        .await
+        .map_err(|_| CliError::Network {
+            message: format!(
+                "timed out after {}s waiting for export response headers",
+                self.header_timeout.as_secs()
+            ),
+        })?
+        .map_err(|e| CliError::Network {
+            message: sanitize_reqwest_error(e),
+        })?;
 
         if !resp.status().is_success() {
             return Err(parse_api_error(resp).await);
@@ -368,9 +380,17 @@ impl DfsClient {
             req = req.header(AUTHORIZATION, format!("Bearer {}", self.token));
         }
 
-        let resp = req.send().await.map_err(|e| CliError::Network {
-            message: sanitize_reqwest_error(e),
-        })?;
+        let resp = tokio::time::timeout(self.header_timeout, req.send())
+            .await
+            .map_err(|_| CliError::Network {
+                message: format!(
+                    "timed out after {}s waiting for export download headers",
+                    self.header_timeout.as_secs()
+                ),
+            })?
+            .map_err(|e| CliError::Network {
+                message: sanitize_reqwest_error(e),
+            })?;
 
         if !resp.status().is_success() {
             return Err(parse_api_error(resp).await);
