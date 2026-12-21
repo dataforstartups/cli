@@ -15,7 +15,24 @@ use dataforstartups_cli::output::{
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            use clap::error::ErrorKind;
+            if matches!(err.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                err.exit();
+            }
+            let wants_json = std::env::args_os().any(|arg| arg == "--json");
+            if wants_json {
+                let cli_err = CliError::InvalidFilter {
+                    message: err.to_string().trim().to_string(),
+                };
+                let _ = writeln!(io::stderr(), "{}", cli_err.format_stderr(true));
+                return ExitCode::from(cli_err.exit_code() as u8);
+            }
+            err.exit();
+        }
+    };
     let json_mode = cli.json;
 
     match run(cli).await {
