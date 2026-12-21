@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: dfs
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: dfs
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: dfs.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run test suite on target platform
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Verify shell pipeline on Unix
+        if: runner.os != 'Windows'
+        run: ./scripts/verify-pipeline.sh ./target/${{ matrix.target }}/release/dfs
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="dfs-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p dist "$NAME"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$NAME/"
+          cp README.md "$NAME/"
+          if [[ "${{ matrix.archive }}" == "tar.gz" ]]; then
+            tar -czf "dist/${NAME}.tar.gz" "$NAME"
+          else
+            7z a "dist/${NAME}.zip" "$NAME"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
