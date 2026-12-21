@@ -41,7 +41,12 @@ pub struct Cli {
     pub api_url: String,
 
     /// Disable interactive prompts and browser launches (also active when stdin is not a TTY)
-    #[arg(long, global = true, env = "DFS_NO_INPUT")]
+    #[arg(
+        long,
+        global = true,
+        env = "DFS_NO_INPUT",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub no_input: bool,
 
     /// Maximum number of retries on HTTP 429 rate limits for safe read operations
