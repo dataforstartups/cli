@@ -632,6 +632,54 @@ fn login_refuses_to_prompt_in_non_interactive_mode() {
         .failure()
         .code(EXIT_AUTH_FLOW)
         .stderr(predicate::str::contains("non-interactive mode"));
+
+    dfs_bin()
+        .env("DFS_NO_INPUT", "1")
+        .args(["login"])
+        .assert()
+        .failure()
+        .code(EXIT_AUTH_FLOW)
+        .stderr(predicate::str::contains("non-interactive mode"));
+}
+
+#[test]
+fn remote_http_api_url_is_rejected() {
+    dfs_bin()
+        .env(ENV_DFS_TOKEN, "secret-token")
+        .args([
+            "--api-url",
+            "http://api.example.com",
+            "--json",
+            "datasets",
+            "list",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("insecure HTTP"));
+}
+
+#[test]
+fn json_mode_formats_cli_usage_errors_as_json() {
+    let assert = dfs_bin()
+        .args([
+            "--json",
+            "directories",
+            "search",
+            "mac-app-directories",
+            "--verified-after",
+            "not-a-date",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stdout(predicate::str::is_empty());
+
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    let err_json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(err_json["error"]["code"], "invalid_filter");
+    assert_eq!(err_json["error"]["exit_code"], 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

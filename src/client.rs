@@ -307,10 +307,7 @@ impl DfsClient {
                 match stream.next().await {
                     Some(Ok(chunk)) => {
                         if first_non_ws.is_none() {
-                            first_non_ws = chunk
-                                .iter()
-                                .copied()
-                                .find(|b| !b.is_ascii_whitespace());
+                            first_non_ws = chunk.iter().copied().find(|b| !b.is_ascii_whitespace());
                         }
                         prefix_buf.extend_from_slice(&chunk);
                         if first_non_ws.is_some() {
@@ -348,8 +345,7 @@ impl DfsClient {
                 }
             }
 
-            return stream_prefixed_to_destination(args, &prefix_buf, stream, expected_bytes)
-                .await;
+            return stream_prefixed_to_destination(args, &prefix_buf, stream, expected_bytes).await;
         }
 
         if args.url_only {
