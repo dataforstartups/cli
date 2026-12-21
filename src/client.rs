@@ -65,6 +65,7 @@ impl DfsClient {
         let base_url = Url::parse(base_url).map_err(|e| CliError::InvalidFilter {
             message: format!("invalid --api-url '{base_url}': {e}"),
         })?;
+        ensure_secure_api_url(&base_url)?;
 
         let http = Client::builder()
             .user_agent(USER_AGENT)
@@ -378,6 +379,31 @@ impl DfsClient {
 
         let expected_bytes = resp.content_length();
         stream_prefixed_to_destination(args, &[], resp.bytes_stream(), expected_bytes).await
+    }
+}
+
+fn ensure_secure_api_url(url: &Url) -> Result<(), CliError> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(url) => Ok(()),
+        "http" => Err(CliError::InvalidFilter {
+            message: format!(
+                "refusing to send bearer tokens over insecure HTTP to remote host '{}'; use https://",
+                url.host_str().unwrap_or("unknown")
+            ),
+        }),
+        scheme => Err(CliError::InvalidFilter {
+            message: format!("unsupported --api-url scheme '{scheme}'; expected https://"),
+        }),
+    }
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
