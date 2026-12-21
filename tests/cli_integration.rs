@@ -1,0 +1,788 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use assert_cmd::Command;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use predicates::prelude::*;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use url::Url;
+
+use dataforstartups_cli::credentials::{StoredCredentials, ENV_CREDENTIALS_FILE, ENV_DFS_TOKEN};
+use dataforstartups_cli::error::{
+    EXIT_AUTH_FLOW, EXIT_NETWORK, EXIT_PAYMENT_REQUIRED, EXIT_RATE_LIMITED, EXIT_UNAUTHORIZED,
+};
+
+struct RawHttpRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<RawHttpRequest> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_text.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    Some(RawHttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+async fn send_json(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    extra_headers: &[(&str, &str)],
+    body: &serde_json::Value,
+) {
+    let payload = serde_json::to_vec(body).unwrap();
+    let mut resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    for (k, v) in extra_headers {
+        resp.push_str(&format!("{k}: {v}\r\n"));
+    }
+    resp.push_str("\r\n");
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.write_all(&payload).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn spawn_mock_server<F, Fut>(handler: F) -> String
+where
+    F: Fn(RawHttpRequest, tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let h = handler.clone();
+            tokio::spawn(async move {
+                if let Some(req) = read_http_request(&mut stream).await {
+                    h(req, stream).await;
+                }
+            });
+        }
+    });
+
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+fn dfs_bin() -> Command {
+    Command::cargo_bin("dfs").unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_credentials_return_exit_code_3_and_never_leak_token() {
+    let secret_token = "dfs_live_super_secret_expired_token_999";
+    let base_url = spawn_mock_server(|_req, mut stream| async move {
+        send_json(
+            &mut stream,
+            "401 Unauthorized",
+            &[],
+            &serde_json::json!({
+                "error": {
+                    "code": "unauthorized",
+                    "message": "token has expired"
+                }
+            }),
+        )
+        .await;
+    })
+    .await;
+
+    let assert = dfs_bin()
+        .env(ENV_DFS_TOKEN, secret_token)
+        .args(["--api-url", &base_url, "--json", "datasets", "list"])
+        .assert()
+        .failure()
+        .code(EXIT_UNAUTHORIZED)
+        .stdout(predicate::str::is_empty());
+
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(!stderr.contains(secret_token), "token leaked to stderr");
+    let err_json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(err_json["error"]["code"], "unauthorized");
+    assert_eq!(err_json["error"]["exit_code"], EXIT_UNAUTHORIZED);
+}
+
+#[test]
+fn expired_stored_credentials_fail_locally_before_network() {
+    let dir = TempDir::new().unwrap();
+    let creds_path = dir.path().join("creds.json");
+    let expired = StoredCredentials {
+        access_token: "stale-token".to_string(),
+        refresh_token: None,
+        expires_at: Some(1),
+    };
+    std::fs::write(&creds_path, serde_json::to_string(&expired).unwrap()).unwrap();
+
+    dfs_bin()
+        .env_remove(ENV_DFS_TOKEN)
+        .env_remove("DATAFORSTARTUPS_TOKEN")
+        .env(ENV_CREDENTIALS_FILE, &creds_path)
+        .args(["--api-url", "http://127.0.0.1:9", "datasets", "list"])
+        .assert()
+        .failure()
+        .code(EXIT_UNAUTHORIZED)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("stored credentials have expired"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_export_returns_payment_required_with_checkout_url() {
+    let base_url = spawn_mock_server(|_req, mut stream| async move {
+        send_json(
+            &mut stream,
+            "402 Payment Required",
+            &[],
+            &serde_json::json!({
+                "error": {
+                    "code": "payment_required",
+                    "message": "Exports require a paid plan.",
+                    "checkout_url": "https://checkout.dodopayments.com/session/test_123"
+                }
+            }),
+        )
+        .await;
+    })
+    .await;
+
+    let assert = dfs_bin()
+        .env(ENV_DFS_TOKEN, "free-plan-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "--json",
+            "datasets",
+            "export",
+            "mac-app-directories",
+            "--format",
+            "csv",
+        ])
+        .assert()
+        .failure()
+        .code(EXIT_PAYMENT_REQUIRED)
+        .stdout(predicate::str::is_empty());
+
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    let err_json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(err_json["error"]["code"], "payment_required");
+    assert_eq!(
+        err_json["error"]["checkout_url"],
+        "https://checkout.dodopayments.com/session/test_123"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_search_returns_valid_json_and_clean_human_output() {
+    let base_url = spawn_mock_server(|_req, mut stream| async move {
+        send_json(
+            &mut stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({
+                "rows": [],
+                "next_cursor": null
+            }),
+        )
+        .await;
+    })
+    .await;
+
+    let assert = dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "--json",
+            "directories",
+            "search",
+            "mac-app-directories",
+            "--kind",
+            "menu_bar",
+            "--cost",
+            "free",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(parsed["rows"].as_array().unwrap().len(), 0);
+    assert!(parsed["next_cursor"].is_null());
+
+    dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "directories",
+            "search",
+            "mac-app-directories",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "No directories matched the query.",
+        ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pagination_supports_manual_cursor_and_all_flag() {
+    let base_url = spawn_mock_server(|req, mut stream| async move {
+        let url = Url::parse(&format!("http://localhost{}", req.target)).unwrap();
+        let params: HashMap<String, String> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+
+        let body = if params.get("cursor").map(String::as_str) == Some("cur_2") {
+            serde_json::json!({
+                "rows": [{
+                    "id": "open-source-mac-os-apps",
+                    "name": "open-source-mac-os-apps",
+                    "url": "https://github.com/serhii-londar/open-source-mac-os-apps",
+                    "submit_url": null,
+                    "dataset": "mac-app-directories",
+                    "kind": "github_list",
+                    "submit_via": "pull_request",
+                    "cost": "free",
+                    "price_usd": null,
+                    "link_rel": "unknown",
+                    "requires_account": true,
+                    "requires_backlink": false,
+                    "requirements": "open-source apps only",
+                    "status": "live",
+                    "last_verified": "2026-12-21",
+                    "notes": null
+                }],
+                "next_cursor": null
+            })
+        } else {
+            serde_json::json!({
+                "rows": [{
+                    "id": "awesome-mac",
+                    "name": "awesome-mac",
+                    "url": "https://github.com/jaywcjlove/awesome-mac",
+                    "submit_url": null,
+                    "dataset": "mac-app-directories",
+                    "kind": "github_list",
+                    "submit_via": "pull_request",
+                    "cost": "free",
+                    "price_usd": null,
+                    "link_rel": "unknown",
+                    "requires_account": true,
+                    "requires_backlink": false,
+                    "requirements": null,
+                    "status": "live",
+                    "last_verified": "2026-12-21",
+                    "notes": null
+                }],
+                "next_cursor": "cur_2"
+            })
+        };
+        send_json(&mut stream, "200 OK", &[], &body).await;
+    })
+    .await;
+
+    // Page 1 returns next_cursor
+    let p1 = dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "--json",
+            "directories",
+            "search",
+            "mac-app-directories",
+            "--limit",
+            "1",
+        ])
+        .assert()
+        .success();
+    let p1_json: serde_json::Value = serde_json::from_slice(&p1.get_output().stdout).unwrap();
+    assert_eq!(p1_json["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(p1_json["next_cursor"], "cur_2");
+
+    // --all combines both pages
+    let all = dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "--json",
+            "directories",
+            "search",
+            "mac-app-directories",
+            "--limit",
+            "1",
+            "--all",
+        ])
+        .assert()
+        .success();
+    let all_json: serde_json::Value = serde_json::from_slice(&all.get_output().stdout).unwrap();
+    assert_eq!(all_json["rows"].as_array().unwrap().len(), 2);
+    assert!(all_json["next_cursor"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limit_retries_safe_reads_and_never_retries_export_post() {
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let g = get_hits.clone();
+    let p = post_hits.clone();
+
+    let base_url = spawn_mock_server(move |req, mut stream| {
+        let g = g.clone();
+        let p = p.clone();
+        async move {
+            if req.method == "GET" && req.target == "/v1/datasets" {
+                let n = g.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    send_json(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        &[("Retry-After", "0")],
+                        &serde_json::json!({
+                            "error": { "code": "rate_limited", "message": "slow down" }
+                        }),
+                    )
+                    .await;
+                } else {
+                    send_json(
+                        &mut stream,
+                        "200 OK",
+                        &[],
+                        &serde_json::json!([{
+                            "id": "startup-directories",
+                            "title": "Startup directories",
+                            "description": "Launch platforms and directories.",
+                            "fields": ["id", "name"],
+                            "updated_at": "2026-12-21"
+                        }]),
+                    )
+                    .await;
+                }
+            } else if req.method == "POST" {
+                p.fetch_add(1, Ordering::SeqCst);
+                send_json(
+                    &mut stream,
+                    "429 Too Many Requests",
+                    &[("Retry-After", "0")],
+                    &serde_json::json!({
+                        "error": { "code": "rate_limited", "message": "export rate limit" }
+                    }),
+                )
+                .await;
+            }
+        }
+    })
+    .await;
+
+    // Safe read retries and succeeds with clean JSON on stdout
+    let ok = dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args(["--api-url", &base_url, "--json", "datasets", "list"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "rate limited (HTTP 429); retrying",
+        ));
+    let datasets: serde_json::Value = serde_json::from_slice(&ok.get_output().stdout).unwrap();
+    assert_eq!(datasets[0]["id"], "startup-directories");
+    assert_eq!(get_hits.load(Ordering::SeqCst), 2);
+
+    // Non-idempotent export POST must NOT retry
+    dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "--max-retries",
+            "3",
+            "datasets",
+            "export",
+            "startup-directories",
+            "--format",
+            "csv",
+        ])
+        .assert()
+        .failure()
+        .code(EXIT_RATE_LIMITED)
+        .stdout(predicate::str::is_empty());
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_export_downloads_chunked_payload_to_file_and_stdout() {
+    let mut csv_payload = String::from("id,name,url\n");
+    for i in 0..2000 {
+        csv_payload.push_str(&format!("dir-{i},Directory {i},https://example.com/{i}\n"));
+    }
+    let payload_bytes = Arc::new(csv_payload.into_bytes());
+    let payload_clone = payload_bytes.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let download_url = format!("{base_url}/downloads/export.csv");
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let payload = payload_clone.clone();
+            let dl_url = download_url.clone();
+            tokio::spawn(async move {
+                if let Some(req) = read_http_request(&mut stream).await {
+                    if req.method == "POST" && req.target.ends_with("/export") {
+                        send_json(
+                            &mut stream,
+                            "200 OK",
+                            &[],
+                            &serde_json::json!({
+                                "url": dl_url,
+                                "expires_at": "2026-12-21T14:00:00Z"
+                            }),
+                        )
+                        .await;
+                    } else if req.method == "GET" && req.target == "/downloads/export.csv" {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        for chunk in payload.chunks(4096) {
+                            let _ = stream.write_all(chunk).await;
+                        }
+                        let _ = stream.shutdown().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let out_file = dir.path().join("export.csv");
+
+    let assert = dfs_bin()
+        .env(ENV_DFS_TOKEN, "paid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "--json",
+            "datasets",
+            "export",
+            "startup-directories",
+            "--format",
+            "csv",
+            "-o",
+            out_file.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let summary: serde_json::Value = serde_json::from_slice(&assert.get_output().stdout).unwrap();
+    assert_eq!(
+        summary["bytes_written"].as_u64(),
+        Some(payload_bytes.len() as u64)
+    );
+    assert_eq!(std::fs::read(&out_file).unwrap(), *payload_bytes);
+
+    // Also verify streaming to stdout
+    let stdout_assert = dfs_bin()
+        .env(ENV_DFS_TOKEN, "paid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "datasets",
+            "export",
+            "startup-directories",
+            "--format",
+            "csv",
+        ])
+        .assert()
+        .success();
+    assert_eq!(stdout_assert.get_output().stdout, *payload_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_download_returns_nonzero_and_removes_partial_file() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let download_url = format!("{base_url}/downloads/broken.csv");
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let dl_url = download_url.clone();
+            tokio::spawn(async move {
+                if let Some(req) = read_http_request(&mut stream).await {
+                    if req.method == "POST" && req.target.ends_with("/export") {
+                        send_json(
+                            &mut stream,
+                            "200 OK",
+                            &[],
+                            &serde_json::json!({
+                                "url": dl_url,
+                                "expires_at": "2026-12-21T14:00:00Z"
+                            }),
+                        )
+                        .await;
+                    } else if req.method == "GET" && req.target == "/downloads/broken.csv" {
+                        // Advertise 10,000 bytes but only send 64 bytes before dropping connection.
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&[b'a'; 64]).await;
+                        let _ = stream.shutdown().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let out_file = dir.path().join("broken.csv");
+
+    let assert = dfs_bin()
+        .env(ENV_DFS_TOKEN, "paid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "--json",
+            "datasets",
+            "export",
+            "startup-directories",
+            "--format",
+            "csv",
+            "-o",
+            out_file.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .code(EXIT_NETWORK)
+        .stdout(predicate::str::is_empty());
+
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    let err_json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(err_json["error"]["code"], "interrupted_download");
+    assert!(
+        !out_file.exists(),
+        "partial export file must not remain at destination"
+    );
+}
+
+#[test]
+fn login_refuses_to_prompt_in_non_interactive_mode() {
+    dfs_bin()
+        .args(["--no-input", "login"])
+        .assert()
+        .failure()
+        .code(EXIT_AUTH_FLOW)
+        .stderr(predicate::str::contains("non-interactive mode"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oauth_pkce_login_and_logout_roundtrip() {
+    let expected_challenge = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let challenge_for_server = expected_challenge.clone();
+
+    let base_url = spawn_mock_server(move |req, mut stream| {
+        let challenge_lock = challenge_for_server.clone();
+        async move {
+            if req.method == "POST" && req.target == "/oauth/token" {
+                let form_str = String::from_utf8_lossy(&req.body);
+                let params: HashMap<String, String> = url::form_urlencoded::parse(form_str.as_bytes())
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+
+                let verifier = params.get("code_verifier").cloned().unwrap_or_default();
+                let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+                let expected = challenge_lock.lock().await.clone();
+
+                if computed == expected && params.get("code").map(String::as_str) == Some("auth-code-42") {
+                    send_json(
+                        &mut stream,
+                        "200 OK",
+                        &[],
+                        &serde_json::json!({
+                            "access_token": "pkce-issued-access-token",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        }),
+                    )
+                    .await;
+                } else {
+                    send_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &[],
+                        &serde_json::json!({
+                            "error": "invalid_grant",
+                            "error_description": "PKCE verification failed"
+                        }),
+                    )
+                    .await;
+                }
+            } else if req.method == "GET" && req.target == "/v1/datasets" {
+                if req.headers.get("authorization").map(String::as_str)
+                    == Some("Bearer pkce-issued-access-token")
+                {
+                    send_json(&mut stream, "200 OK", &[], &serde_json::json!([])).await;
+                } else {
+                    send_json(
+                        &mut stream,
+                        "401 Unauthorized",
+                        &[],
+                        &serde_json::json!({ "error": { "code": "unauthorized", "message": "bad token" } }),
+                    )
+                    .await;
+                }
+            }
+        }
+    })
+    .await;
+
+    let dir = TempDir::new().unwrap();
+    let creds_path = dir.path().join("creds.json");
+    let bin_path = assert_cmd::cargo::cargo_bin("dfs");
+
+    let mut child = StdCommand::new(bin_path)
+        .env_remove(ENV_DFS_TOKEN)
+        .env_remove("DATAFORSTARTUPS_TOKEN")
+        .env(ENV_CREDENTIALS_FILE, &creds_path)
+        .args([
+            "--api-url",
+            &base_url,
+            "--json",
+            "login",
+            "--no-browser",
+            "--auth-url",
+            &format!("{base_url}/oauth/authorize"),
+            "--token-url",
+            &format!("{base_url}/oauth/token"),
+            "--callback-timeout",
+            "15",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Read stderr until the authorization URL is printed.
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut auth_url_line = String::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim().starts_with("http://") {
+            auth_url_line = line.trim().to_string();
+            break;
+        }
+        line.clear();
+    }
+    assert!(!auth_url_line.is_empty(), "expected auth URL on stderr");
+
+    let parsed = Url::parse(&auth_url_line).unwrap();
+    let q: HashMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        q.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    let challenge = q.get("code_challenge").unwrap().clone();
+    *expected_challenge.lock().await = challenge;
+
+    let redirect_uri = q.get("redirect_uri").unwrap();
+    let state = q.get("state").unwrap();
+    let callback_url = format!("{redirect_uri}?code=auth-code-42&state={state}");
+
+    let cb_resp = reqwest::get(&callback_url).await.unwrap();
+    assert!(cb_resp.status().is_success());
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "login failed: {:?}", output);
+    let login_json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(login_json["authenticated"], true);
+
+    // Stored credentials now authenticate API calls
+    dfs_bin()
+        .env_remove(ENV_DFS_TOKEN)
+        .env_remove("DATAFORSTARTUPS_TOKEN")
+        .env(ENV_CREDENTIALS_FILE, &creds_path)
+        .args(["--api-url", &base_url, "--json", "datasets", "list"])
+        .assert()
+        .success();
+
+    // Logout removes stored credentials
+    dfs_bin()
+        .env(ENV_CREDENTIALS_FILE, &creds_path)
+        .args(["--json", "logout"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"logged_out\":true"));
+
+    // Subsequent call without DFS_TOKEN fails with 401 exit code
+    dfs_bin()
+        .env_remove(ENV_DFS_TOKEN)
+        .env_remove("DATAFORSTARTUPS_TOKEN")
+        .env(ENV_CREDENTIALS_FILE, &creds_path)
+        .args(["--api-url", &base_url, "datasets", "list"])
+        .assert()
+        .failure()
+        .code(EXIT_UNAUTHORIZED);
+}
