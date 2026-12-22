@@ -162,13 +162,25 @@ impl DfsClient {
         &self,
         stderr: &mut impl Write,
     ) -> Result<Vec<DatasetSummary>, CliError> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum DatasetsResponse {
+            Array(Vec<DatasetSummary>),
+            Wrapped { datasets: Vec<DatasetSummary> },
+        }
+
         let url = self.endpoint(&["v1", "datasets"])?;
         let resp = self.get_with_retry(url, stderr).await?;
-        resp.json::<Vec<DatasetSummary>>()
+        let parsed = resp
+            .json::<DatasetsResponse>()
             .await
             .map_err(|e| CliError::Network {
                 message: format!("failed to decode datasets response: {e}"),
-            })
+            })?;
+        Ok(match parsed {
+            DatasetsResponse::Array(items) => items,
+            DatasetsResponse::Wrapped { datasets } => datasets,
+        })
     }
 
     pub async fn describe_dataset(
