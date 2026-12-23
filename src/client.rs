@@ -304,16 +304,6 @@ impl DfsClient {
         // If the response is a signed download URL JSON object (`{ "url", "expires_at" }`),
         // either return it (--url-only) or stream-download from the returned URL.
         if is_json && !is_direct_attachment && content_len.map(|n| n <= 65_536).unwrap_or(true) {
-            if args.url_only {
-                let link = resp
-                    .json::<ExportLink>()
-                    .await
-                    .map_err(|e| CliError::Network {
-                        message: format!("failed to decode export link response: {e}"),
-                    })?;
-                return Ok(ExportResult::Link(link));
-            }
-
             // Peek leading chunks (skipping whitespace-only chunks) to distinguish
             // `{ "url", "expires_at" }` from a direct streamed JSON array `[...]`.
             let expected_bytes = resp.content_length();
@@ -358,9 +348,22 @@ impl DfsClient {
                     }
                 }
 
-                if let Ok(link) = serde_json::from_slice::<ExportLink>(&prefix_buf) {
-                    return self.download_signed_export(args, &link).await;
+                if prefix_buf.len() <= 65_536 {
+                    if let Ok(link) = serde_json::from_slice::<ExportLink>(&prefix_buf) {
+                        if args.url_only {
+                            return Ok(ExportResult::Link(link));
+                        }
+                        return self.download_signed_export(args, &link).await;
+                    }
                 }
+            }
+
+            if args.url_only {
+                return Err(CliError::Api {
+                    status: 200,
+                    message: "server streamed export directly instead of returning a download URL"
+                        .to_string(),
+                });
             }
 
             return stream_prefixed_to_destination(args, &prefix_buf, stream, expected_bytes).await;
