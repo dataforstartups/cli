@@ -834,3 +834,78 @@ async fn oauth_pkce_login_and_logout_roundtrip() {
         .failure()
         .code(EXIT_UNAUTHORIZED);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_requests_advertise_gzip_and_brotli_encoding() {
+    let seen_accept_encoding = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let seen_clone = Arc::clone(&seen_accept_encoding);
+
+    let base_url = spawn_mock_server(move |req, mut stream| {
+        let seen_clone = Arc::clone(&seen_clone);
+        async move {
+            let enc = req.headers.get("accept-encoding").cloned();
+            *seen_clone.lock().await = enc;
+            send_json(
+                &mut stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({ "datasets": [] }),
+            )
+            .await;
+        }
+    })
+    .await;
+
+    dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args(["--api-url", &base_url, "--json", "datasets", "list"])
+        .assert()
+        .success();
+
+    let header = seen_accept_encoding
+        .lock()
+        .await
+        .clone()
+        .expect("expected Accept-Encoding header");
+    assert!(
+        header.contains("gzip"),
+        "expected gzip in Accept-Encoding, got: {header}"
+    );
+    assert!(
+        header.contains("br"),
+        "expected br in Accept-Encoding, got: {header}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn url_only_rejects_chunked_direct_json_export_without_buffering() {
+    let base_url = spawn_mock_server(|_req, mut stream| async move {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(headers.as_bytes()).await;
+        let first_chunk = b"[{\"id\":\"row-1\"}";
+        let _ = stream
+            .write_all(format!("{:x}\r\n", first_chunk.len()).as_bytes())
+            .await;
+        let _ = stream.write_all(first_chunk).await;
+        let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+    })
+    .await;
+
+    dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args([
+            "--api-url",
+            &base_url,
+            "datasets",
+            "export",
+            "startup-directories",
+            "--format",
+            "json",
+            "--url-only",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "server streamed export directly instead of returning a download URL",
+        ));
+}
