@@ -17,6 +17,7 @@ use url::Url;
 use dataforstartups_cli::credentials::{StoredCredentials, ENV_CREDENTIALS_FILE, ENV_DFS_TOKEN};
 use dataforstartups_cli::error::{
     EXIT_AUTH_FLOW, EXIT_NETWORK, EXIT_PAYMENT_REQUIRED, EXIT_RATE_LIMITED, EXIT_UNAUTHORIZED,
+    EXIT_USAGE,
 };
 
 struct RawHttpRequest {
@@ -133,10 +134,8 @@ async fn expired_credentials_return_exit_code_3_and_never_leak_token() {
             "401 Unauthorized",
             &[],
             &serde_json::json!({
-                "error": {
-                    "code": "unauthorized",
-                    "message": "token has expired"
-                }
+                "error": "unauthorized",
+                "message": "token has expired"
             }),
         )
         .await;
@@ -189,11 +188,9 @@ async fn denied_export_returns_payment_required_with_checkout_url() {
             "402 Payment Required",
             &[],
             &serde_json::json!({
-                "error": {
-                    "code": "payment_required",
-                    "message": "Exports require a paid plan.",
-                    "checkout_url": "https://checkout.dodopayments.com/session/test_123"
-                }
+                "error": "payment_required",
+                "message": "Exports need a paid plan.",
+                "checkout_url": "https://checkout.dodopayments.com/session/test_123"
             }),
         )
         .await;
@@ -224,6 +221,10 @@ async fn denied_export_returns_payment_required_with_checkout_url() {
         err_json["error"]["checkout_url"],
         "https://checkout.dodopayments.com/session/test_123"
     );
+    assert!(err_json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Exports need a paid plan."));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -276,21 +277,17 @@ async fn empty_search_returns_valid_json_and_clean_human_output() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "No directories matched the query.",
-        ));
+        .stdout(predicate::str::contains("No rows matched the query."));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pagination_supports_manual_cursor_and_all_flag() {
     let base_url = spawn_mock_server(|req, mut stream| async move {
-        let url = Url::parse(&format!("http://localhost{}", req.target)).unwrap();
-        let params: HashMap<String, String> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, "/v1/datasets/mac-app-directories/query");
+        let sent: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
 
-        let body = if params.get("cursor").map(String::as_str) == Some("cur_2") {
+        let body = if sent["cursor"] == "cur_2" {
             serde_json::json!({
                 "rows": [{
                     "id": "open-source-mac-os-apps",
@@ -398,7 +395,7 @@ async fn rate_limit_retries_safe_reads_and_never_retries_export_post() {
                         "429 Too Many Requests",
                         &[("Retry-After", "0")],
                         &serde_json::json!({
-                            "error": { "code": "rate_limited", "message": "slow down" }
+                            "error": "rate_limited", "message": "slow down"
                         }),
                     )
                     .await;
@@ -407,13 +404,16 @@ async fn rate_limit_retries_safe_reads_and_never_retries_export_post() {
                         &mut stream,
                         "200 OK",
                         &[],
-                        &serde_json::json!([{
+                        &serde_json::json!({ "datasets": [{
                             "id": "startup-directories",
                             "title": "Startup directories",
                             "description": "Launch platforms and directories.",
+                            "schema_family": "a_new_family",
+                            "access": "a_new_access",
+                            "a_new_field": 1,
                             "fields": ["id", "name"],
                             "updated_at": "2026-12-21"
-                        }]),
+                        }] }),
                     )
                     .await;
                 }
@@ -424,7 +424,7 @@ async fn rate_limit_retries_safe_reads_and_never_retries_export_post() {
                     "429 Too Many Requests",
                     &[("Retry-After", "0")],
                     &serde_json::json!({
-                        "error": { "code": "rate_limited", "message": "export rate limit" }
+                        "error": "rate_limited", "message": "export rate limit"
                     }),
                 )
                 .await;
@@ -444,6 +444,8 @@ async fn rate_limit_retries_safe_reads_and_never_retries_export_post() {
         ));
     let datasets: serde_json::Value = serde_json::from_slice(&ok.get_output().stdout).unwrap();
     assert_eq!(datasets[0]["id"], "startup-directories");
+    assert_eq!(datasets[0]["access"], "a_new_access");
+    assert_eq!(datasets[0]["a_new_field"], 1);
     assert_eq!(get_hits.load(Ordering::SeqCst), 2);
 
     // Non-idempotent export POST must NOT retry
@@ -692,15 +694,18 @@ async fn oauth_pkce_login_and_logout_roundtrip() {
         async move {
             if req.method == "POST" && req.target == "/oauth/token" {
                 let form_str = String::from_utf8_lossy(&req.body);
-                let params: HashMap<String, String> = url::form_urlencoded::parse(form_str.as_bytes())
-                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                    .collect();
+                let params: HashMap<String, String> =
+                    url::form_urlencoded::parse(form_str.as_bytes())
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
 
                 let verifier = params.get("code_verifier").cloned().unwrap_or_default();
                 let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
                 let expected = challenge_lock.lock().await.clone();
 
-                if computed == expected && params.get("code").map(String::as_str) == Some("auth-code-42") {
+                if computed == expected
+                    && params.get("code").map(String::as_str) == Some("auth-code-42")
+                {
                     send_json(
                         &mut stream,
                         "200 OK",
@@ -728,13 +733,19 @@ async fn oauth_pkce_login_and_logout_roundtrip() {
                 if req.headers.get("authorization").map(String::as_str)
                     == Some("Bearer pkce-issued-access-token")
                 {
-                    send_json(&mut stream, "200 OK", &[], &serde_json::json!([])).await;
+                    send_json(
+                        &mut stream,
+                        "200 OK",
+                        &[],
+                        &serde_json::json!({ "datasets": [] }),
+                    )
+                    .await;
                 } else {
                     send_json(
                         &mut stream,
                         "401 Unauthorized",
                         &[],
-                        &serde_json::json!({ "error": { "code": "unauthorized", "message": "bad token" } }),
+                        &serde_json::json!({ "error": "unauthorized", "message": "bad token" }),
                     )
                     .await;
                 }
@@ -833,6 +844,332 @@ async fn oauth_pkce_login_and_logout_roundtrip() {
         .assert()
         .failure()
         .code(EXIT_UNAUTHORIZED);
+}
+
+/// Three pages of 100 rows, then `status` with `body` for every other call.
+async fn spawn_three_pages_then(
+    status: &'static str,
+    headers: &'static [(&'static str, &'static str)],
+    body: serde_json::Value,
+) -> String {
+    spawn_mock_server(move |req, mut stream| {
+        let body = body.clone();
+        async move {
+            let sent: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let page = match sent["cursor"].as_str() {
+                None => 0,
+                Some("page-1") => 1,
+                Some("page-2") => 2,
+                _ => return send_json(&mut stream, status, headers, &body).await,
+            };
+            let rows: Vec<_> = (page * 100..page * 100 + 100)
+                .map(|n| {
+                    serde_json::json!({
+                        "provider": format!("provider-{n:03}"),
+                        "program": "Credits",
+                        "url": "https://example.com",
+                        "value_usd": 0.1,
+                        "a_new_field": n
+                    })
+                })
+                .collect();
+            let answer = serde_json::json!({
+                "rows": rows,
+                "next_cursor": format!("page-{}", page + 1),
+                "preview_limited": false
+            });
+            send_json(&mut stream, "200 OK", &[], &answer).await;
+        }
+    })
+    .await
+}
+
+fn query_all(base_url: &str, extra: &[&str]) -> std::process::Output {
+    dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args(["--api-url", base_url, "--max-retries", "0"])
+        .args(["datasets", "query", "startup-credits"])
+        .args(["--limit", "100", "--all"])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_already_fetched_survive_the_end_of_the_month() {
+    let base_url = spawn_three_pages_then(
+        "402 Payment Required",
+        &[],
+        serde_json::json!({
+            "error": "row_limit_reached",
+            "message": "You used the 300 rows of this month.",
+            "checkout_url": "https://app.dataforstartups.io/billing",
+            "resets_at": "2027-01-01T00:00:00.000Z"
+        }),
+    )
+    .await;
+
+    let table = query_all(&base_url, &[]);
+    assert_eq!(table.status.code(), Some(EXIT_PAYMENT_REQUIRED));
+    let stdout = String::from_utf8(table.stdout).unwrap();
+    assert_eq!(stdout.matches("provider-").count(), 300);
+    assert_eq!(stdout.matches("PROVIDER").count(), 1);
+    let stderr = String::from_utf8(table.stderr).unwrap();
+    for part in [
+        "You used the 300 rows of this month.",
+        "https://app.dataforstartups.io/billing",
+        "2027-01-01T00:00:00.000Z",
+        "--cursor page-3",
+    ] {
+        assert!(stderr.contains(part), "{part} is missing in: {stderr}");
+    }
+
+    let json = query_all(&base_url, &["--json"]);
+    assert_eq!(json.status.code(), Some(EXIT_PAYMENT_REQUIRED));
+    let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let rows = document["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 300);
+    assert_eq!(rows[299]["a_new_field"], 299);
+    assert_eq!(rows[299]["value_usd"], 0.1);
+    assert_eq!(document["next_cursor"], "page-3");
+    assert_eq!(document["preview_limited"], false);
+    let error: serde_json::Value = serde_json::from_slice(&json.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "row_limit_reached");
+    assert_eq!(
+        error["error"]["checkout_url"],
+        "https://app.dataforstartups.io/billing"
+    );
+    assert_eq!(error["error"]["resets_at"], "2027-01-01T00:00:00.000Z");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_already_fetched_survive_a_rate_limit() {
+    let base_url = spawn_three_pages_then(
+        "429 Too Many Requests",
+        &[("Retry-After", "60")],
+        serde_json::json!({ "error": "rate_limited", "message": "Too many requests." }),
+    )
+    .await;
+
+    let output = query_all(&base_url, &["--json"]);
+    assert_eq!(output.status.code(), Some(EXIT_RATE_LIMITED));
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["rows"].as_array().unwrap().len(), 300);
+    assert_eq!(document["next_cursor"], "page-3");
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["retry_after_secs"], 60);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_is_sent_again_after_a_rate_limit() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let base_url = spawn_mock_server(move |_req, mut stream| {
+        let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            if first {
+                let body = serde_json::json!({ "error": "rate_limited", "message": "Wait." });
+                let headers = [("Retry-After", "0")];
+                send_json(&mut stream, "429 Too Many Requests", &headers, &body).await;
+            } else {
+                let body = serde_json::json!({ "rows": [{ "id": "a" }], "next_cursor": null });
+                send_json(&mut stream, "200 OK", &[], &body).await;
+            }
+        }
+    })
+    .await;
+
+    dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args(["--api-url", &base_url, "datasets", "query", "oss-perks"])
+        .assert()
+        .success();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_and_unknown_errors_keep_their_code() {
+    let base_url = spawn_mock_server(|req, mut stream| async move {
+        let (status, body) = if req.target.ends_with("/export") {
+            (
+                "403 Forbidden",
+                serde_json::json!({
+                    "error": "insufficient_scope",
+                    "message": "This token does not grant the datasets:export scope."
+                }),
+            )
+        } else {
+            (
+                "402 Payment Required",
+                serde_json::json!({
+                    "error": "a_new_code",
+                    "message": "Something new.",
+                    "checkout_url": "https://example.com/pay",
+                    "resets_at": "2027-01-01T00:00:00.000Z"
+                }),
+            )
+        };
+        send_json(&mut stream, status, &[], &body).await;
+    })
+    .await;
+    let run = |args: &[&str]| {
+        dfs_bin()
+            .env(ENV_DFS_TOKEN, "valid-token")
+            .args(["--api-url", &base_url])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let human = run(&["datasets", "export", "oss-perks"]);
+    assert_eq!(human.status.code(), Some(EXIT_UNAUTHORIZED));
+    assert!(String::from_utf8_lossy(&human.stderr).contains("run `dfs login` again"));
+    let json = run(&["--json", "datasets", "export", "oss-perks"]);
+    let error: serde_json::Value = serde_json::from_slice(&json.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "insufficient_scope");
+
+    let unknown = run(&["--json", "datasets", "query", "oss-perks"]);
+    assert_eq!(unknown.status.code(), Some(EXIT_PAYMENT_REQUIRED));
+    assert!(unknown.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&unknown.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "a_new_code");
+    assert_eq!(error["error"]["checkout_url"], "https://example.com/pay");
+    assert_eq!(error["error"]["resets_at"], "2027-01-01T00:00:00.000Z");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn filters_are_sent_with_the_types_of_the_api() {
+    let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen = bodies.clone();
+    let base_url = spawn_mock_server(move |req, mut stream| {
+        let seen = seen.clone();
+        async move {
+            seen.lock()
+                .await
+                .push(serde_json::from_slice(&req.body).unwrap());
+            let (status, body) = if req.target.ends_with("/export") {
+                (
+                    "402 Payment Required",
+                    serde_json::json!({ "error": "payment_required", "message": "No." }),
+                )
+            } else {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "rows": [{ "id": "1", "headline": "New\u{1b}[31m\nthing", "post_url": "https://example.com/1" }],
+                        "next_cursor": null
+                    }),
+                )
+            };
+            send_json(&mut stream, status, &[], &body).await;
+        }
+    })
+    .await;
+    let run = |args: &[&str]| {
+        dfs_bin()
+            .env(ENV_DFS_TOKEN, "valid-token")
+            .args(["--api-url", &base_url])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let unknown = run(&[
+        "datasets",
+        "query",
+        "a-new-dataset",
+        "--filter",
+        "brand=1000",
+        "--filter",
+        "min_likes=5",
+        "--filter",
+        "has_video=false",
+        "--sort",
+        "a_new_sort",
+    ]);
+    let stdout = String::from_utf8(unknown.stdout).unwrap();
+    assert!(stdout.contains("HEADLINE"), "{stdout}");
+    assert!(stdout.contains("https://example.com/1"), "{stdout}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    run(&[
+        "directories",
+        "search",
+        "startup-directories",
+        "--category",
+        "launch platform",
+        "--min-domain-rating",
+        "50",
+        "--min-monthly-visits",
+        "1000",
+        "--submit-via",
+        "pull_request",
+        "--sort",
+        "domain_rating",
+    ]);
+    run(&[
+        "datasets",
+        "export",
+        "founder-posts",
+        "--format",
+        "json",
+        "--filter",
+        "format=video",
+        "--filter",
+        "min_vs_usual=2.5",
+    ]);
+
+    let bodies = bodies.lock().await;
+    assert_eq!(
+        bodies[0],
+        serde_json::json!({
+            "filters": { "brand": "1000", "min_likes": 5, "has_video": false },
+            "sort": "a_new_sort",
+            "limit": 25
+        })
+    );
+    assert_eq!(
+        bodies[1],
+        serde_json::json!({
+            "filters": {
+                "category": "launch platform",
+                "min_domain_rating": 50,
+                "min_monthly_visits": 1000,
+                "submit_via": "pull_request"
+            },
+            "sort": "domain_rating",
+            "limit": 25
+        })
+    );
+    assert_eq!(
+        bodies[2],
+        serde_json::json!({
+            "format": "json",
+            "filters": { "format": "video", "min_vs_usual": 2.5 }
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directories_search_refuses_other_datasets_before_rows_are_counted() {
+    let base_url = spawn_mock_server(|req, mut stream| async move {
+        assert_eq!(req.method, "GET", "no query may be sent");
+        let body = serde_json::json!({
+            "dataset": "startup-credits", "schema_family": "perk", "access": "free", "fields": []
+        });
+        send_json(&mut stream, "200 OK", &[], &body).await;
+    })
+    .await;
+
+    dfs_bin()
+        .env(ENV_DFS_TOKEN, "valid-token")
+        .args(["--api-url", &base_url])
+        .args(["directories", "search", "startup-credits"])
+        .assert()
+        .code(EXIT_USAGE)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "dfs datasets query startup-credits",
+        ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

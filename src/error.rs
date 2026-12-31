@@ -16,10 +16,21 @@ pub enum CliError {
     #[error("unauthorized: {message}")]
     Unauthorized { message: String },
 
+    #[error("insufficient scope: {message}")]
+    InsufficientScope { message: String },
+
     #[error("payment required: {message}")]
     PaymentRequired {
         message: String,
         checkout_url: Option<String>,
+        resets_at: Option<String>,
+    },
+
+    #[error("row limit reached: {message}")]
+    RowLimitReached {
+        message: String,
+        checkout_url: Option<String>,
+        resets_at: Option<String>,
     },
 
     #[error("not found: {message}")]
@@ -44,8 +55,15 @@ pub enum CliError {
     #[error("network error: {message}")]
     Network { message: String },
 
+    /// Every other answer of the API. `code` is its own, also when this version does not know it.
     #[error("API error (HTTP {status}): {message}")]
-    Api { status: u16, message: String },
+    Api {
+        status: u16,
+        code: Option<String>,
+        message: String,
+        checkout_url: Option<String>,
+        resets_at: Option<String>,
+    },
 
     #[error("authentication flow error: {message}")]
     AuthFlow { message: String },
@@ -75,6 +93,8 @@ struct JsonErrorBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     checkout_url: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    resets_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes_written: Option<u64>,
@@ -86,8 +106,10 @@ struct JsonErrorBody<'a> {
 impl CliError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            CliError::Unauthorized { .. } => EXIT_UNAUTHORIZED,
-            CliError::PaymentRequired { .. } => EXIT_PAYMENT_REQUIRED,
+            CliError::Unauthorized { .. } | CliError::InsufficientScope { .. } => EXIT_UNAUTHORIZED,
+            CliError::PaymentRequired { .. } | CliError::RowLimitReached { .. } => {
+                EXIT_PAYMENT_REQUIRED
+            }
             CliError::RateLimited { .. } => EXIT_RATE_LIMITED,
             CliError::NotFound { .. } => EXIT_NOT_FOUND,
             CliError::InvalidFilter { .. } => EXIT_USAGE,
@@ -95,20 +117,30 @@ impl CliError {
             CliError::AuthFlow { .. }
             | CliError::CredentialStore { .. }
             | CliError::NonInteractive { .. } => EXIT_AUTH_FLOW,
-            CliError::Api { .. } | CliError::Io(_) | CliError::Json(_) => EXIT_GENERAL,
+            CliError::Api { status, .. } => match status {
+                400 | 422 => EXIT_USAGE,
+                401 => EXIT_UNAUTHORIZED,
+                402 => EXIT_PAYMENT_REQUIRED,
+                404 => EXIT_NOT_FOUND,
+                429 => EXIT_RATE_LIMITED,
+                _ => EXIT_GENERAL,
+            },
+            CliError::Io(_) | CliError::Json(_) => EXIT_GENERAL,
         }
     }
 
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             CliError::Unauthorized { .. } => "unauthorized",
+            CliError::InsufficientScope { .. } => "insufficient_scope",
             CliError::PaymentRequired { .. } => "payment_required",
+            CliError::RowLimitReached { .. } => "row_limit_reached",
             CliError::NotFound { .. } => "not_found",
             CliError::InvalidFilter { .. } => "invalid_filter",
             CliError::RateLimited { .. } => "rate_limited",
             CliError::InterruptedDownload { .. } => "interrupted_download",
             CliError::Network { .. } => "network_error",
-            CliError::Api { .. } => "api_error",
+            CliError::Api { code, .. } => code.as_deref().unwrap_or("api_error"),
             CliError::AuthFlow { .. } => "auth_flow_error",
             CliError::CredentialStore { .. } => "credential_store_error",
             CliError::NonInteractive { .. } => "non_interactive",
@@ -118,56 +150,79 @@ impl CliError {
     }
 
     pub fn format_stderr(&self, json: bool) -> String {
+        let (checkout_url, resets_at) = match self {
+            CliError::PaymentRequired {
+                checkout_url,
+                resets_at,
+                ..
+            }
+            | CliError::RowLimitReached {
+                checkout_url,
+                resets_at,
+                ..
+            }
+            | CliError::Api {
+                checkout_url,
+                resets_at,
+                ..
+            } => (checkout_url.as_deref(), resets_at.as_deref()),
+            _ => (None, None),
+        };
+        let retry_after_secs = match self {
+            CliError::RateLimited {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            _ => None,
+        };
+
         if json {
-            let (checkout_url, retry_after_secs, bytes_written, expected_bytes) = match self {
-                CliError::PaymentRequired { checkout_url, .. } => {
-                    (checkout_url.as_deref(), None, None, None)
-                }
-                CliError::RateLimited {
-                    retry_after_secs, ..
-                } => (None, *retry_after_secs, None, None),
+            let (bytes_written, expected_bytes) = match self {
                 CliError::InterruptedDownload {
                     bytes_written,
                     expected_bytes,
                     ..
-                } => (None, None, Some(*bytes_written), *expected_bytes),
-                _ => (None, None, None, None),
+                } => (Some(*bytes_written), *expected_bytes),
+                _ => (None, None),
             };
             let envelope = JsonErrorEnvelope {
                 error: JsonErrorBody {
                     code: self.code(),
                     message: self.to_string(),
                     checkout_url,
+                    resets_at,
                     retry_after_secs,
                     bytes_written,
                     expected_bytes,
                     exit_code: self.exit_code(),
                 },
             };
-            serde_json::to_string(&envelope).unwrap_or_else(|_| format!("error: {self}"))
-        } else {
-            let mut out = format!("error: {self}");
-            match self {
-                CliError::Unauthorized { .. } => {
-                    out.push_str(
-                        "\nhint: run `dfs login` or set the DFS_TOKEN environment variable.",
-                    );
-                }
-                CliError::PaymentRequired {
-                    checkout_url: Some(url),
-                    ..
-                } => {
-                    out.push_str(&format!("\ncheckout: {url}"));
-                }
-                CliError::RateLimited {
-                    retry_after_secs: Some(secs),
-                    ..
-                } => {
-                    out.push_str(&format!("\nhint: retry after {secs}s."));
-                }
-                _ => {}
-            }
-            out
+            return serde_json::to_string(&envelope).unwrap_or_else(|_| format!("error: {self}"));
         }
+
+        let mut out = format!("error: {self}");
+        match self {
+            CliError::Unauthorized { .. } => {
+                out.push_str("\nhint: run `dfs login` or set the DFS_TOKEN environment variable.");
+            }
+            CliError::InsufficientScope { .. } => {
+                out.push_str(
+                    "\nhint: run `dfs login` again to get a token with this scope. If DFS_TOKEN is set, it is used instead: replace or unset it.",
+                );
+            }
+            CliError::Api {
+                code: Some(code), ..
+            } => out.push_str(&format!("\ncode: {code}")),
+            _ => {}
+        }
+        if let Some(secs) = retry_after_secs {
+            out.push_str(&format!("\nhint: retry after {secs}s."));
+        }
+        if let Some(url) = checkout_url {
+            out.push_str(&format!("\ncheckout: {url}"));
+        }
+        if let Some(at) = resets_at {
+            out.push_str(&format!("\nresets_at: {at}"));
+        }
+        out
     }
 }

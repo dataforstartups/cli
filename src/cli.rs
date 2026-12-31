@@ -1,9 +1,12 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use serde_json::Number;
 
 use crate::contract::{
     DEFAULT_API_BASE_URL, DEFAULT_OAUTH_CLIENT_ID, OPENAPI_SHA256, OPENAPI_VERSION,
 };
+use crate::error::CliError;
+use crate::query::{parse_number, Record};
 
 fn long_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -21,7 +24,7 @@ fn long_version() -> &'static str {
 #[derive(Debug, Parser)]
 #[command(
     name = "dfs",
-    about = "DataForStartups CLI for dataset discovery, directory search, and streaming exports",
+    about = "Search and download the DataForStartups datasets",
     version = env!("CARGO_PKG_VERSION"),
     long_version = long_version(),
     propagate_version = true
@@ -63,10 +66,10 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Discover, describe, and export datasets
+    /// List, describe, query and export datasets
     Datasets(DatasetsArgs),
 
-    /// Search directory listings inside a dataset
+    /// Search the directory datasets with a flag for each filter
     Directories(DirectoriesArgs),
 
     /// Authenticate with DataForStartups via browser OAuth (PKCE)
@@ -89,9 +92,12 @@ pub enum DatasetsCommand {
 
     /// Describe fields and enum values of a dataset
     Describe {
-        /// Dataset identifier (e.g. mac-app-directories, startup-directories)
+        /// Dataset identifier (e.g. mac-app-directories, startup-credits)
         dataset: String,
     },
+
+    /// Query the rows of any dataset (every row counts towards your month)
+    Query(QueryArgs),
 
     /// Export a dataset as CSV or JSON (streams without buffering the full dataset)
     Export(ExportArgs),
@@ -105,7 +111,7 @@ pub struct DirectoriesArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum DirectoriesCommand {
-    /// Search directory rows in a dataset with filters, sorting, and cursor pagination
+    /// Search a directory dataset (every row counts towards your month)
     Search(SearchArgs),
 }
 
@@ -140,6 +146,20 @@ pub struct FilterArgs {
     #[arg(long, value_enum)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusFilter>,
+    /// What the directory lists (e.g. "launch platform")
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+
+    /// Lowest Ahrefs Domain Rating (0-100)
+    #[arg(long, value_parser = parse_number)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_domain_rating: Option<Number>,
+
+    /// Lowest number of monthly visits
+    #[arg(long, value_parser = parse_number)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_monthly_visits: Option<Number>,
 
     /// Return rows verified after this ISO date (YYYY-MM-DD)
     #[arg(long, value_parser = validate_iso_date)]
@@ -148,40 +168,8 @@ pub struct FilterArgs {
 }
 
 impl FilterArgs {
-    pub fn is_empty(&self) -> bool {
-        self.kind.is_none()
-            && self.cost.is_none()
-            && self.link_rel.is_none()
-            && self.submit_via.is_none()
-            && self.requires_backlink.is_none()
-            && self.status.is_none()
-            && self.verified_after.is_none()
-    }
-
-    pub fn to_query_pairs(&self) -> Vec<(&'static str, String)> {
-        let mut pairs = Vec::new();
-        if let Some(ref kind) = self.kind {
-            pairs.push(("kind", kind.clone()));
-        }
-        if let Some(cost) = self.cost {
-            pairs.push(("cost", cost.as_str().to_string()));
-        }
-        if let Some(link_rel) = self.link_rel {
-            pairs.push(("link_rel", link_rel.as_str().to_string()));
-        }
-        if let Some(submit_via) = self.submit_via {
-            pairs.push(("submit_via", submit_via.as_str().to_string()));
-        }
-        if let Some(requires_backlink) = self.requires_backlink {
-            pairs.push(("requires_backlink", requires_backlink.to_string()));
-        }
-        if let Some(status) = self.status {
-            pairs.push(("status", status.as_str().to_string()));
-        }
-        if let Some(ref verified_after) = self.verified_after {
-            pairs.push(("verified_after", verified_after.clone()));
-        }
-        pairs
+    pub fn to_record(&self) -> Result<Record, CliError> {
+        Ok(serde_json::from_value(serde_json::to_value(self)?)?)
     }
 }
 
@@ -197,6 +185,29 @@ pub struct SearchArgs {
     #[arg(long, value_enum)]
     pub sort: Option<SortOrder>,
 
+    #[command(flatten)]
+    pub paging: PagingArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct QueryArgs {
+    /// Dataset identifier (e.g. startup-credits, x-launches, angel-investors)
+    pub dataset: String,
+
+    /// Filter as key=value; repeat it for more, and all have to match
+    #[arg(long = "filter", value_name = "KEY=VALUE", value_parser = parse_filter)]
+    pub filters: Vec<(String, String)>,
+
+    /// Sort order; each dataset has its own (see https://dataforstartups.io/docs/apis)
+    #[arg(long)]
+    pub sort: Option<String>,
+
+    #[command(flatten)]
+    pub paging: PagingArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct PagingArgs {
     /// Number of rows per page (1-100)
     #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u16).range(1..=100))]
     pub limit: u16,
@@ -205,7 +216,7 @@ pub struct SearchArgs {
     #[arg(long)]
     pub cursor: Option<String>,
 
-    /// Automatically follow next_cursor to fetch all pages
+    /// Follow next_cursor to the last page; rows are printed as they arrive
     #[arg(long)]
     pub all: bool,
 }
@@ -223,9 +234,13 @@ pub struct ExportArgs {
     #[arg(long, short = 'o')]
     pub output: Option<String>,
 
-    /// Only print the signed download URL and expiry instead of streaming the file
+    /// Only print the download URL (15 minutes, 3 downloads) instead of streaming the file
     #[arg(long)]
     pub url_only: bool,
+
+    /// Filter as key=value for any dataset; repeat it for more, and all have to match
+    #[arg(long = "filter", value_name = "KEY=VALUE", value_parser = parse_filter)]
+    pub raw_filters: Vec<(String, String)>,
 
     #[command(flatten)]
     pub filters: FilterArgs,
@@ -282,12 +297,15 @@ impl ExportFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum SortOrder {
     Name,
     #[value(name = "last_verified")]
     LastVerified,
+    #[value(name = "domain_rating")]
+    DomainRating,
+    #[value(name = "monthly_visits")]
+    MonthlyVisits,
 }
 
 impl SortOrder {
@@ -295,6 +313,8 @@ impl SortOrder {
         match self {
             SortOrder::Name => "name",
             SortOrder::LastVerified => "last_verified",
+            SortOrder::DomainRating => "domain_rating",
+            SortOrder::MonthlyVisits => "monthly_visits",
         }
     }
 }
@@ -306,16 +326,7 @@ pub enum CostFilter {
     Paid,
     #[value(name = "free_and_paid")]
     FreeAndPaid,
-}
-
-impl CostFilter {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            CostFilter::Free => "free",
-            CostFilter::Paid => "paid",
-            CostFilter::FreeAndPaid => "free_and_paid",
-        }
-    }
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize)]
@@ -326,20 +337,9 @@ pub enum LinkRelFilter {
     Ugc,
     Sponsored,
     None,
+    Mixed,
+    Conditional,
     Unknown,
-}
-
-impl LinkRelFilter {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            LinkRelFilter::Dofollow => "dofollow",
-            LinkRelFilter::Nofollow => "nofollow",
-            LinkRelFilter::Ugc => "ugc",
-            LinkRelFilter::Sponsored => "sponsored",
-            LinkRelFilter::None => "none",
-            LinkRelFilter::Unknown => "unknown",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize)]
@@ -354,21 +354,7 @@ pub enum SubmitViaFilter {
     Launch,
     Application,
     Account,
-}
-
-impl SubmitViaFilter {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            SubmitViaFilter::Form => "form",
-            SubmitViaFilter::PullRequest => "pull_request",
-            SubmitViaFilter::Issue => "issue",
-            SubmitViaFilter::Cli => "cli",
-            SubmitViaFilter::Email => "email",
-            SubmitViaFilter::Launch => "launch",
-            SubmitViaFilter::Application => "application",
-            SubmitViaFilter::Account => "account",
-        }
-    }
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize)]
@@ -379,13 +365,10 @@ pub enum StatusFilter {
     Dead,
 }
 
-impl StatusFilter {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            StatusFilter::Live => "live",
-            StatusFilter::Paused => "paused",
-            StatusFilter::Dead => "dead",
-        }
+fn parse_filter(input: &str) -> Result<(String, String), String> {
+    match input.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.to_string(), value.to_string())),
+        _ => Err(format!("expected key=value, got '{input}'")),
     }
 }
 
