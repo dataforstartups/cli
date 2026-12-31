@@ -5,3 +5,4 @@ pub mod credentials;
 pub mod error;
 pub mod oauth;
 pub mod output;
+pub mod query;

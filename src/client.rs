@@ -7,41 +7,34 @@ use rand::RngCore;
 use reqwest::header::{
     HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER,
 };
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use url::Url;
 
-use crate::cli::{ExportArgs, ExportFormat, FilterArgs, SearchArgs};
+use crate::cli::{ExportArgs, ExportFormat};
 use crate::error::CliError;
-use crate::output::{
-    DatasetSchema, DatasetSummary, DirectorySearchResponse, ExportFileResult, ExportLink,
-};
+use crate::output::{ExportFileResult, ExportLink};
+use crate::query::{QueryPage, QueryRequest, Record, DIRECTORY_DATASETS};
 
 const USER_AGENT: &str = concat!("dfs/", env!("CARGO_PKG_VERSION"));
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 const STREAM_WRITE_BUF_CAPACITY: usize = 256 * 1024;
 
-#[derive(Debug, Deserialize)]
-struct ApiErrorWrapper {
-    error: Option<ApiErrorPayload>,
-    code: Option<String>,
+/// The body of every API error. `error` is the code.
+#[derive(Debug, Default, Deserialize)]
+struct ApiErrorBody {
+    error: Option<String>,
     message: Option<String>,
     checkout_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ApiErrorPayload {
-    code: Option<String>,
-    message: Option<String>,
-    checkout_url: Option<String>,
+    resets_at: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct ExportRequestBody<'a> {
     format: ExportFormat,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    filters: Option<&'a FilterArgs>,
+    #[serde(skip_serializing_if = "Record::is_empty")]
+    filters: &'a Record,
 }
 
 pub enum ExportResult {
@@ -113,17 +106,16 @@ impl DfsClient {
         Ok(url)
     }
 
-    /// Executes a safe idempotent GET request with `Retry-After` handling on HTTP 429.
-    async fn get_with_retry(
+    /// Sends a read and handles `Retry-After` on HTTP 429, which never costs rows. Other
+    /// failures are not sent again: the API may have counted the rows of the first try.
+    async fn send_with_retry(
         &self,
-        url: Url,
+        request: impl Fn() -> RequestBuilder,
         stderr: &mut impl Write,
     ) -> Result<Response, CliError> {
         let mut attempt: u32 = 0;
         loop {
-            let resp = self
-                .http
-                .get(url.clone())
+            let resp = request()
                 .timeout(self.request_timeout)
                 .header(AUTHORIZATION, self.auth_header.clone())
                 .send()
@@ -158,113 +150,87 @@ impl DfsClient {
         }
     }
 
-    pub async fn list_datasets(
-        &self,
-        stderr: &mut impl Write,
-    ) -> Result<Vec<DatasetSummary>, CliError> {
+    pub async fn list_datasets(&self, stderr: &mut impl Write) -> Result<Vec<Record>, CliError> {
         #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum DatasetsResponse {
-            Array(Vec<DatasetSummary>),
-            Wrapped { datasets: Vec<DatasetSummary> },
+        struct DatasetsResponse {
+            datasets: Vec<Record>,
         }
 
         let url = self.endpoint(&["v1", "datasets"])?;
-        let resp = self.get_with_retry(url, stderr).await?;
+        let resp = self
+            .send_with_retry(|| self.http.get(url.clone()), stderr)
+            .await?;
         let parsed = resp
             .json::<DatasetsResponse>()
             .await
             .map_err(|e| CliError::Network {
                 message: format!("failed to decode datasets response: {e}"),
             })?;
-        Ok(match parsed {
-            DatasetsResponse::Array(items) => items,
-            DatasetsResponse::Wrapped { datasets } => datasets,
-        })
+        Ok(parsed.datasets)
     }
 
     pub async fn describe_dataset(
         &self,
         dataset: &str,
         stderr: &mut impl Write,
-    ) -> Result<DatasetSchema, CliError> {
+    ) -> Result<Record, CliError> {
         let url = self.endpoint(&["v1", "datasets", dataset])?;
-        let resp = self.get_with_retry(url, stderr).await?;
-        resp.json::<DatasetSchema>()
-            .await
-            .map_err(|e| CliError::Network {
-                message: format!("failed to decode dataset schema response: {e}"),
-            })
+        let resp = self
+            .send_with_retry(|| self.http.get(url.clone()), stderr)
+            .await?;
+        resp.json().await.map_err(|e| CliError::Network {
+            message: format!("failed to decode dataset schema response: {e}"),
+        })
     }
 
-    pub async fn search_directories(
+    /// Refuses a dataset without directories before a query counts rows. A dataset this version
+    /// does not know is looked up, which is free.
+    pub async fn ensure_directory_dataset(
         &self,
-        args: &SearchArgs,
+        dataset: &str,
         stderr: &mut impl Write,
-    ) -> Result<DirectorySearchResponse, CliError> {
-        let mut cursor = args.cursor.clone();
-        let mut all_rows = Vec::with_capacity(args.limit as usize);
-        let mut last_next_cursor;
-
-        let base_search_url = self.endpoint(&["v1", "datasets", &args.dataset, "directories"])?;
-        let filter_pairs = args.filters.to_query_pairs();
-        let limit_str = args.limit.to_string();
-
-        loop {
-            let mut url = base_search_url.clone();
-            {
-                let mut pairs = url.query_pairs_mut();
-                for (k, v) in &filter_pairs {
-                    pairs.append_pair(k, v);
-                }
-                if let Some(sort) = args.sort {
-                    pairs.append_pair("sort", sort.as_str());
-                }
-                pairs.append_pair("limit", &limit_str);
-                if let Some(ref c) = cursor {
-                    pairs.append_pair("cursor", c);
-                }
-            }
-
-            let resp = self.get_with_retry(url, stderr).await?;
-            let page =
-                resp.json::<DirectorySearchResponse>()
-                    .await
-                    .map_err(|e| CliError::Network {
-                        message: format!("failed to decode directory search response: {e}"),
-                    })?;
-
-            all_rows.extend(page.rows);
-            last_next_cursor = page.next_cursor;
-
-            if !args.all {
-                break;
-            }
-            match &last_next_cursor {
-                Some(next) if Some(next) != cursor.as_ref() => {
-                    cursor = Some(next.clone());
-                }
-                _ => break,
-            }
+    ) -> Result<(), CliError> {
+        if DIRECTORY_DATASETS.contains(&dataset) {
+            return Ok(());
         }
+        let schema = self.describe_dataset(dataset, stderr).await?;
+        if schema.get("schema_family").and_then(|f| f.as_str()) == Some("directory") {
+            return Ok(());
+        }
+        Err(CliError::InvalidFilter {
+            message: format!(
+                "'{dataset}' is not a directory dataset; use `dfs datasets query {dataset}` instead"
+            ),
+        })
+    }
 
-        Ok(DirectorySearchResponse {
-            rows: all_rows,
-            next_cursor: if args.all { None } else { last_next_cursor },
+    /// One page of any dataset. Every row in it counts towards the month.
+    pub async fn query_page(
+        &self,
+        dataset: &str,
+        request: &QueryRequest<'_>,
+        stderr: &mut impl Write,
+    ) -> Result<QueryPage, CliError> {
+        let url = self.endpoint(&["v1", "datasets", dataset, "query"])?;
+        let resp = self
+            .send_with_retry(|| self.http.post(url.clone()).json(request), stderr)
+            .await?;
+        resp.json().await.map_err(|e| CliError::Network {
+            message: format!("failed to decode query response: {e}"),
         })
     }
 
     /// Exports a dataset. Does NOT automatically retry export creation (non-idempotent POST).
     /// Streams the resulting file without buffering the full dataset in memory.
-    pub async fn export_dataset(&self, args: &ExportArgs) -> Result<ExportResult, CliError> {
+    pub async fn export_dataset(
+        &self,
+        args: &ExportArgs,
+        filters: &Record,
+    ) -> Result<ExportResult, CliError> {
         let url = self.endpoint(&["v1", "datasets", &args.dataset, "export"])?;
         let body = ExportRequestBody {
             format: args.format,
-            filters: if args.filters.is_empty() {
-                None
-            } else {
-                Some(&args.filters)
-            },
+            filters,
         };
 
         let resp = tokio::time::timeout(
@@ -359,22 +325,14 @@ impl DfsClient {
             }
 
             if args.url_only {
-                return Err(CliError::Api {
-                    status: 200,
-                    message: "server streamed export directly instead of returning a download URL"
-                        .to_string(),
-                });
+                return Err(no_download_url());
             }
 
             return stream_prefixed_to_destination(args, &prefix_buf, stream, expected_bytes).await;
         }
 
         if args.url_only {
-            return Err(CliError::Api {
-                status: 200,
-                message: "server streamed export directly instead of returning a download URL"
-                    .to_string(),
-            });
+            return Err(no_download_url());
         }
 
         let expected_bytes = resp.content_length();
@@ -415,6 +373,16 @@ impl DfsClient {
 
         let expected_bytes = resp.content_length();
         stream_prefixed_to_destination(args, &[], resp.bytes_stream(), expected_bytes).await
+    }
+}
+
+fn no_download_url() -> CliError {
+    CliError::Api {
+        status: 200,
+        code: None,
+        message: "server streamed export directly instead of returning a download URL".to_string(),
+        checkout_url: None,
+        resets_at: None,
     }
 }
 
@@ -588,46 +556,53 @@ async fn parse_api_error(resp: Response) -> CliError {
     let retry_after = parse_retry_after(resp.headers());
     let body = resp.text().await.unwrap_or_default();
 
-    let parsed = serde_json::from_str::<ApiErrorWrapper>(&body).ok();
-    let (code, message, checkout_url) = match parsed {
-        Some(wrapper) => {
-            if let Some(inner) = wrapper.error {
-                (inner.code, inner.message, inner.checkout_url)
-            } else {
-                (wrapper.code, wrapper.message, wrapper.checkout_url)
-            }
-        }
-        None => (None, None, None),
-    };
+    let ApiErrorBody {
+        error: code,
+        message,
+        checkout_url,
+        resets_at,
+    } = serde_json::from_str(&body).unwrap_or_default();
+    let message = message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| {
+        status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_string()
+    });
 
-    let default_msg = status
-        .canonical_reason()
-        .unwrap_or("request failed")
-        .to_string();
-    let message = message
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or(default_msg);
-
-    match (status, code.as_deref()) {
-        (StatusCode::UNAUTHORIZED, _) | (_, Some("unauthorized")) => {
-            CliError::Unauthorized { message }
-        }
-        (StatusCode::PAYMENT_REQUIRED, _) | (_, Some("payment_required")) => {
-            CliError::PaymentRequired {
-                message,
-                checkout_url,
-            }
-        }
-        (StatusCode::NOT_FOUND, _) | (_, Some("not_found")) => CliError::NotFound { message },
-        (StatusCode::TOO_MANY_REQUESTS, _) | (_, Some("rate_limited")) => CliError::RateLimited {
+    // The code decides. The status only does when there is none, as from a proxy.
+    let kind = code.as_deref().unwrap_or(match status {
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::PAYMENT_REQUIRED => "payment_required",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => "invalid_filter",
+        _ => "",
+    });
+    match kind {
+        "unauthorized" => CliError::Unauthorized { message },
+        "insufficient_scope" => CliError::InsufficientScope { message },
+        "payment_required" => CliError::PaymentRequired {
+            message,
+            checkout_url,
+            resets_at,
+        },
+        "row_limit_reached" => CliError::RowLimitReached {
+            message,
+            checkout_url,
+            resets_at,
+        },
+        "not_found" => CliError::NotFound { message },
+        "rate_limited" => CliError::RateLimited {
             message,
             retry_after_secs: retry_after,
         },
-        (StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY, _)
-        | (_, Some("invalid_filter")) => CliError::InvalidFilter { message },
+        "invalid_filter" => CliError::InvalidFilter { message },
         _ => CliError::Api {
             status: status.as_u16(),
+            code,
             message,
+            checkout_url,
+            resets_at,
         },
     }
 }

@@ -2,14 +2,14 @@ pub const OPENAPI_SPEC_JSON: &str = include_str!("../openapi/public-v1.json");
 pub const OPENAPI_VERSION: &str = env!("DFS_OPENAPI_VERSION");
 pub const OPENAPI_SHA256: &str = env!("DFS_OPENAPI_SHA256");
 
-pub const OP_LIST_DATASETS: &str = "list_datasets";
-pub const OP_DESCRIBE_DATASET: &str = "describe_dataset";
-pub const OP_QUERY_DIRECTORIES: &str = "query_directories";
-pub const OP_EXPORT_DATASET: &str = "export_dataset";
+pub const OP_LIST_DATASETS: &str = "listDatasets";
+pub const OP_DESCRIBE_DATASET: &str = "describeDataset";
+pub const OP_QUERY_DATASET: &str = "queryDataset";
+pub const OP_EXPORT_DATASET: &str = "exportDataset";
 
 pub const PATH_LIST_DATASETS: &str = "/v1/datasets";
 pub const PATH_DESCRIBE_DATASET: &str = "/v1/datasets/{dataset}";
-pub const PATH_QUERY_DIRECTORIES: &str = "/v1/datasets/{dataset}/directories";
+pub const PATH_QUERY_DATASET: &str = "/v1/datasets/{dataset}/query";
 pub const PATH_EXPORT_DATASET: &str = "/v1/datasets/{dataset}/export";
 
 pub const DEFAULT_API_BASE_URL: &str = "https://api.dataforstartups.io";

@@ -9,9 +9,8 @@ use dataforstartups_cli::client::{DfsClient, ExportResult};
 use dataforstartups_cli::credentials::{default_store, resolve_access_token};
 use dataforstartups_cli::error::{CliError, EXIT_OK};
 use dataforstartups_cli::oauth::run_login;
-use dataforstartups_cli::output::{
-    write_dataset_schema, write_datasets_list, write_directory_search, write_export_link,
-};
+use dataforstartups_cli::output::{write_dataset_schema, write_datasets_list, write_export_link};
+use dataforstartups_cli::query::{add_filters, run_query, QueryRequest, Record};
 
 const STDOUT_BUF_CAPACITY: usize = 64 * 1024;
 
@@ -137,10 +136,32 @@ async fn run_async(cli: Cli) -> Result<(), CliError> {
                     stdout.flush()?;
                     Ok(())
                 }
+                DatasetsCommand::Query(query_args) => {
+                    let mut filters = Record::new();
+                    add_filters(&mut filters, &query_args.filters)?;
+                    let request = QueryRequest {
+                        filters,
+                        sort: query_args.sort.as_deref(),
+                        limit: query_args.paging.limit,
+                        cursor: query_args.paging.cursor,
+                    };
+                    run_query(
+                        &client,
+                        &query_args.dataset,
+                        request,
+                        query_args.paging.all,
+                        cli.json,
+                        &mut stdout,
+                        &mut stderr,
+                    )
+                    .await
+                }
                 DatasetsCommand::Export(export_args) => {
+                    let mut filters = export_args.filters.to_record()?;
+                    add_filters(&mut filters, &export_args.raw_filters)?;
                     // Release stdout lock before streaming async stdout writes.
                     drop(stdout);
-                    let result = client.export_dataset(&export_args).await?;
+                    let result = client.export_dataset(&export_args, &filters).await?;
                     let mut stdout =
                         BufWriter::with_capacity(STDOUT_BUF_CAPACITY, io::stdout().lock());
                     match result {
@@ -179,10 +200,25 @@ async fn run_async(cli: Cli) -> Result<(), CliError> {
             let client = DfsClient::new(&cli.api_url, token, cli.timeout, cli.max_retries)?;
             match dir_args.command {
                 DirectoriesCommand::Search(search_args) => {
-                    let response = client.search_directories(&search_args, &mut stderr).await?;
-                    write_directory_search(&mut stdout, &mut stderr, &response, cli.json)?;
-                    stdout.flush()?;
-                    Ok(())
+                    client
+                        .ensure_directory_dataset(&search_args.dataset, &mut stderr)
+                        .await?;
+                    let request = QueryRequest {
+                        filters: search_args.filters.to_record()?,
+                        sort: search_args.sort.map(|sort| sort.as_str()),
+                        limit: search_args.paging.limit,
+                        cursor: search_args.paging.cursor,
+                    };
+                    run_query(
+                        &client,
+                        &search_args.dataset,
+                        request,
+                        search_args.paging.all,
+                        cli.json,
+                        &mut stdout,
+                        &mut stderr,
+                    )
+                    .await
                 }
             }
         }

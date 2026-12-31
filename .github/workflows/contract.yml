@@ -1,0 +1,17 @@
+name: API contract
+
+# Not part of CI: the API changing must not block an unrelated pull request.
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  matches-live-api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/check-contract.sh openapi/public-v1.json
